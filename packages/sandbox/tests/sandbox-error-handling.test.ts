@@ -56,7 +56,7 @@ describe('Sandbox.containerFetch() error classification', () => {
   let mockEnv: any;
   let startAndWaitSpy: ReturnType<typeof vi.spyOn>;
 
-  // All 11 transient patterns from sandbox.ts isTransientStartupError()
+  // All transient patterns from sandbox.ts isTransientStartupError()
   // Each pattern maps to a real error source
   const TRANSIENT_PATTERNS = [
     // From workerd container-client.c++ line 144
@@ -75,6 +75,13 @@ describe('Sandbox.containerFetch() error classification', () => {
     // From workerd container-client.c++ line 417
     'monitor failed to find container',
 
+    // Container name collision from concurrent startAndWaitForPorts calls (workerd)
+    'container already exists',
+
+    // Container restart during startup (workerd)
+    'container crashed',
+    'container exited',
+
     // Generic timeout patterns (various layers)
     'timed out',
     'timeout',
@@ -85,7 +92,6 @@ describe('Sandbox.containerFetch() error classification', () => {
   // These come from workerd container-client.c++ lines 307-309
   const PERMANENT_ERRORS = [
     'no such image available named myimage',
-    'container already exists',
     'permission denied: cannot access docker socket',
     'invalid container configuration',
     'unknown error occurred'
@@ -197,6 +203,33 @@ describe('Sandbox.containerFetch() error classification', () => {
       expect(response.status).toBe(503);
     });
 
+    it('returns 503 for "container already exists" (concurrent startup race)', async () => {
+      const response = await triggerContainerFetchWithError(
+        'Container already exists with name sandbox-123'
+      );
+
+      expect(response.status).toBe(503);
+      expect(response.headers.get('Retry-After')).toBe('3');
+    });
+
+    it('returns 503 for "container crashed" during port check', async () => {
+      const response = await triggerContainerFetchWithError(
+        'Container crashed while checking for ports, did you start the container and setup the entrypoint correctly?'
+      );
+
+      expect(response.status).toBe(503);
+      expect(response.headers.get('Retry-After')).toBe('3');
+    });
+
+    it('returns 503 for "container exited" with unexpected exit code', async () => {
+      const response = await triggerContainerFetchWithError(
+        'Container exited with unexpected exit code: 970768'
+      );
+
+      expect(response.status).toBe(503);
+      expect(response.headers.get('Retry-After')).toBe('3');
+    });
+
     // Parameterized test for comprehensive coverage of all patterns
     it.each(TRANSIENT_PATTERNS)(
       'returns 503 for pattern: "%s"',
@@ -243,14 +276,6 @@ describe('Sandbox.containerFetch() error classification', () => {
       const body = await response.text();
       expect(body).toContain('Failed to start container');
       expect(body).toContain('No such image');
-    });
-
-    it('returns 500 for "container already exists" errors (workerd)', async () => {
-      const response = await triggerContainerFetchWithError(
-        'Container already exists with name sandbox-123'
-      );
-
-      expect(response.status).toBe(500);
     });
 
     it('returns 500 for permission errors', async () => {
@@ -343,6 +368,82 @@ describe('Sandbox.containerFetch() error classification', () => {
       // startAndWaitForPorts should NOT be called when healthy
       expect(startAndWaitSpy).not.toHaveBeenCalled();
       expect(response.status).toBe(200);
+
+      parentContainerFetch.mockRestore();
+    });
+  });
+
+  describe('startup dedup', () => {
+    it('concurrent containerFetch calls share a single startAndWaitForPorts call', async () => {
+      // Make startAndWaitForPorts take some time to resolve
+      let resolveStartup: () => void;
+      const startupPromise = new Promise<void>((resolve) => {
+        resolveStartup = resolve;
+      });
+      startAndWaitSpy.mockReturnValue(startupPromise);
+
+      // Mock parent containerFetch for the actual fetch after startup
+      const parentContainerFetch = vi
+        .spyOn(
+          Object.getPrototypeOf(Object.getPrototypeOf(sandbox)),
+          'containerFetch'
+        )
+        .mockResolvedValue(new Response('OK'));
+
+      // Fire two concurrent containerFetch calls
+      const promise1 = sandbox.containerFetch(
+        new Request('http://localhost/test1'),
+        {},
+        3000
+      );
+      const promise2 = sandbox.containerFetch(
+        new Request('http://localhost/test2'),
+        {},
+        3000
+      );
+
+      // Resolve the startup
+      resolveStartup!();
+
+      const [response1, response2] = await Promise.all([promise1, promise2]);
+
+      expect(response1.status).toBe(200);
+      expect(response2.status).toBe(200);
+      // startAndWaitForPorts called only once despite two concurrent requests
+      expect(startAndWaitSpy).toHaveBeenCalledTimes(1);
+
+      parentContainerFetch.mockRestore();
+    });
+
+    it('clears startup promise after failure so next call can retry', async () => {
+      // First call fails with transient error
+      startAndWaitSpy.mockRejectedValueOnce(
+        new Error('container port not found')
+      );
+
+      const response1 = await sandbox.containerFetch(
+        new Request('http://localhost/test1'),
+        {},
+        3000
+      );
+      expect(response1.status).toBe(503);
+
+      // Second call should invoke startAndWaitForPorts again (not stuck on old promise)
+      const parentContainerFetch = vi
+        .spyOn(
+          Object.getPrototypeOf(Object.getPrototypeOf(sandbox)),
+          'containerFetch'
+        )
+        .mockResolvedValueOnce(new Response('OK'));
+      startAndWaitSpy.mockResolvedValueOnce(undefined);
+
+      const response2 = await sandbox.containerFetch(
+        new Request('http://localhost/test2'),
+        {},
+        3000
+      );
+      expect(response2.status).toBe(200);
+      expect(startAndWaitSpy).toHaveBeenCalledTimes(2);
 
       parentContainerFetch.mockRestore();
     });

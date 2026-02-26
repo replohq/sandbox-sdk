@@ -177,6 +177,7 @@ export class Sandbox<Env = unknown> extends Container<Env> implements ISandbox {
   private keepAliveEnabled: boolean = false;
   private activeMounts: Map<string, MountInfo> = new Map();
   private transport: 'http' | 'websocket' = 'http';
+  private startupPromise: Promise<void> | null = null;
 
   /**
    * Default container startup timeouts (conservative for production)
@@ -883,23 +884,32 @@ export class Sandbox<Env = unknown> extends Container<Env> implements ISandbox {
 
     const state = await this.getState();
 
-    // If container not healthy, start it with production timeouts
+    // If container not healthy, start it with production timeouts.
+    // Dedup concurrent calls so only one startAndWaitForPorts runs at a time.
     if (state.status !== 'healthy') {
       try {
-        this.logger.debug('Starting container with configured timeouts', {
-          instanceTimeout: this.containerTimeouts.instanceGetTimeoutMS,
-          portTimeout: this.containerTimeouts.portReadyTimeoutMS
-        });
+        if (!this.startupPromise) {
+          this.logger.debug('Starting container with configured timeouts', {
+            instanceTimeout: this.containerTimeouts.instanceGetTimeoutMS,
+            portTimeout: this.containerTimeouts.portReadyTimeoutMS
+          });
 
-        await this.startAndWaitForPorts({
-          ports: port,
-          cancellationOptions: {
-            instanceGetTimeoutMS: this.containerTimeouts.instanceGetTimeoutMS,
-            portReadyTimeoutMS: this.containerTimeouts.portReadyTimeoutMS,
-            waitInterval: this.containerTimeouts.waitIntervalMS,
-            abort: request.signal
-          }
-        });
+          this.startupPromise = this.startAndWaitForPorts({
+            ports: port,
+            cancellationOptions: {
+              instanceGetTimeoutMS: this.containerTimeouts.instanceGetTimeoutMS,
+              portReadyTimeoutMS: this.containerTimeouts.portReadyTimeoutMS,
+              waitInterval: this.containerTimeouts.waitIntervalMS,
+              abort: request.signal
+            }
+          }).finally(() => {
+            this.startupPromise = null;
+          });
+        } else {
+          this.logger.debug('Joining existing container startup');
+        }
+
+        await this.startupPromise;
       } catch (e) {
         // 1. Provisioning: Container VM not yet available
         if (this.isNoInstanceError(e)) {
@@ -967,7 +977,6 @@ export class Sandbox<Env = unknown> extends Container<Env> implements ISandbox {
    *
    * Errors NOT included (permanent failures):
    * - "no such image" - missing Docker image
-   * - "container already exists" - name collision
    * - Configuration errors
    */
   private isTransientStartupError(error: unknown): boolean {
@@ -992,6 +1001,13 @@ export class Sandbox<Env = unknown> extends Container<Env> implements ISandbox {
 
       // Monitor race conditions (workerd)
       'monitor failed to find container',
+
+      // Container name collision from concurrent startAndWaitForPorts calls (workerd)
+      'container already exists',
+
+      // Container restart during startup (workerd)
+      'container crashed',
+      'container exited',
 
       // Timeouts (various layers)
       'timed out',
